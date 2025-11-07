@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>实时语音识别</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 20px;
+            background-color: #f5f7fa;
+            color: #333;
+        }
+        
+        .container {
+            background-color: white;
+            border-radius: 10px;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+            padding: 20px;
+            margin-top: 20px;
+        }
+        
+        h1 {
+            color: #2c3e50;
+            text-align: center;
+            margin-bottom: 30px;
+        }
+        
+        .control-panel {
+            display: flex;
+            justify-content: center;
+            gap: 20px;
+            margin-bottom: 30px;
+        }
+        
+        button {
+            padding: 10px 20px;
+            border: none;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 16px;
+            transition: all 0.3s ease;
+        }
+        
+        #startBtn {
+            background-color: #3498db;
+            color: white;
+        }
+        
+        #startBtn:hover {
+            background-color: #2980b9;
+        }
+        
+        #stopBtn {
+            background-color: #e74c3c;
+            color: white;
+            disabled: true;
+        }
+        
+        #stopBtn:hover {
+            background-color: #c0392b;
+        }
+        
+        .status-indicator {
+            text-align: center;
+            margin-bottom: 20px;
+            font-weight: bold;
+        }
+        
+        .connected {
+            color: #27ae60;
+        }
+        
+        .disconnected {
+            color: #e74c3c;
+        }
+        
+        .connecting {
+            color: #f39c12;
+        }
+        
+        .results-container {
+            height: 300px;
+            overflow-y: auto;
+            border: 1px solid #ddd;
+            border-radius: 5px;
+            padding: 15px;
+            background-color: #fafafa;
+            font-family: monospace;
+        }
+        
+        .result-item {
+            margin-bottom: 10px;
+            padding: 8px;
+            border-radius: 4px;
+        }
+        
+        .partial {
+            color: #3498db;
+            background-color: rgba(52, 152, 219, 0.1);
+        }
+        
+        .final {
+            color: #2c3e50;
+            background-color: rgba(44, 62, 80, 0.1);
+            font-weight: bold;
+        }
+        
+        .error {
+            color: #e74c3c;
+            background-color: rgba(231, 76, 60, 0.1);
+        }
+        
+        .info {
+            color: #7f8c8d;
+            font-size: 14px;
+            margin-top: 20px;
+        }
+        
+        .volume-indicator {
+            height: 10px;
+            width: 100%;
+            background-color: #ecf0f1;
+            border-radius: 5px;
+            margin: 15px 0;
+            overflow: hidden;
+        }
+        
+        .volume-bar {
+            height: 100%;
+            background-color: #3498db;
+            width: 0%;
+            transition: width 0.1s ease;
+        }
+        
+        .hidden {
+            display: none;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>实时语音识别</h1>
+        
+        <div class="control-panel">
+            <button id="startBtn">开始识别</button>
+            <button id="stopBtn" disabled>停止识别</button>
+        </div>
+        
+        <div class="status-indicator" id="status">未连接</div>
+        
+        <div class="volume-indicator hidden" id="volumeContainer">
+            <div class="volume-bar" id="volumeBar"></div>
+        </div>
+        
+        <div class="results-container" id="results">
+            <div class="info">等待开始识别...</div>
+        </div>
+        
+        <div class="info">
+            <p>提示：点击"开始识别"后，请允许浏览器访问麦克风，然后对着麦克风说话。</p>
+            <p id="connectionInfo">连接信息：未连接</p>
+        </div>
+    </div>
+
+    <script>
+        // 全局变量
+        let websocket = null;
+        let mediaRecorder = null;
+        let audioChunks = [];
+        let isRecording = false;
+        let audioContext = null;
+        let analyser = null;
+        let microphone = null;
+        let javascriptNode = null;
+        let mediaStream = null;
+        let messageId = 0;
+
+        // DOM元素
+        const startBtn = document.getElementById('startBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const status = document.getElementById('status');
+        const results = document.getElementById('results');
+        const connectionInfo = document.getElementById('connectionInfo');
+        const volumeContainer = document.getElementById('volumeContainer');
+        const volumeBar = document.getElementById('volumeBar');
+
+        // 连接到WebSocket服务器
+        function connectWebSocket() {
+            // 连接到独立的API服务器
+            // 根据当前页面协议决定WebSocket协议
+            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            
+            // API服务器地址 - 可根据部署情况修改
+            const apiHost = 'localhost'; // 可以改为实际API服务器地址
+            const apiPort = '8765';    // API服务器端口
+            
+            const wsUrl = `${protocol}//${apiHost}:${apiPort}/asr`;
+            
+            status.textContent = '正在连接...';
+            status.className = 'status-indicator connecting';
+            
+            console.log('连接WebSocket API:', wsUrl);
+            websocket = new WebSocket(wsUrl);
+            
+            websocket.onopen = function(event) {
+                status.textContent = '已连接';
+                status.className = 'status-indicator connected';
+                startBtn.disabled = false;
+                addResult('info', 'WebSocket连接已建立');
+            };
+            
+            websocket.onmessage = function(event) {
+                try {
+                    const data = JSON.parse(event.data);
+                    handleServerMessage(data);
+                } catch (e) {
+                    console.error('解析服务器消息失败:', e);
+                    addResult('error', `解析消息失败: ${e.message}`);
+                }
+            };
+            
+            websocket.onerror = function(error) {
+                status.textContent = '连接错误';
+                status.className = 'status-indicator disconnected';
+                addResult('error', `WebSocket错误: ${error.message || '未知错误'}`);
+            };
+            
+            websocket.onclose = function(event) {
+                status.textContent = '连接已断开';
+                status.className = 'status-indicator disconnected';
+                startBtn.disabled = false;  // 允许重新连接
+                stopBtn.disabled = true;
+                
+                if (isRecording) {
+                    stopRecording();
+                }
+                
+                addResult('info', `连接已关闭，代码: ${event.code}`);
+            };
+        }
+
+        // 处理服务器消息
+        function handleServerMessage(data) {
+            const { type, message, timestamp } = data;
+            
+            switch (type) {
+                case 'connection_established':
+                    connectionInfo.textContent = `连接信息: ${data.client_id} | 采样率: ${data.sample_rate}Hz`;
+                    addResult('info', '语音识别服务已准备就绪');
+                    break;
+                    
+                case 'recognition_result':
+                    const { text, is_sentence_end } = data;
+                    const resultType = is_sentence_end ? 'final' : 'partial';
+                    addResult(resultType, text);
+                    break;
+                    
+                case 'error':
+                    addResult('error', message);
+                    break;
+                    
+                default:
+                    console.warn('未知消息类型:', type);
+            }
+        }
+
+        // 添加识别结果到界面
+        function addResult(type, text) {
+            const resultItem = document.createElement('div');
+            resultItem.className = `result-item ${type}`;
+            
+            const timestamp = new Date().toLocaleTimeString();
+            resultItem.textContent = `[${timestamp}] ${text}`;
+            
+            results.appendChild(resultItem);
+            
+            // 自动滚动到底部
+            results.scrollTop = results.scrollHeight;
+            
+            // 限制显示的结果数量
+            while (results.children.length > 50) {
+                results.removeChild(results.firstChild);
+            }
+        }
+
+        // 开始录音
+        async function startRecording() {
+            try {
+                // 确保前一个音频上下文已关闭
+                if (audioContext) {
+                    await audioContext.close();
+                }
+                
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                
+                // 创建新的音频上下文
+                audioContext = new AudioContext({ sampleRate: 16000 });
+                
+                // 设置音频分析
+                setupAudioAnalyser(stream);
+                
+                isRecording = true;
+                mediaStream = stream;
+                
+                startBtn.disabled = true;
+                stopBtn.disabled = false;
+                volumeContainer.classList.remove('hidden');
+                
+                try {
+                    // 尝试使用AudioWorklet（更现代、更高效）
+                    await audioContext.audioWorklet.addModule('pcm-audio-processor.js');
+                    useAudioWorklet(stream);
+                } catch (error) {
+                    console.warn('AudioWorklet不可用，使用ScriptProcessorNode:', error);
+                    addResult('info', '使用备用音频处理模式');
+                    // 回退到ScriptProcessorNode
+                    useScriptProcessor(stream);
+                }
+                
+                addResult('info', '开始录音...');
+                
+            } catch (error) {
+                console.error('无法访问麦克风:', error);
+                addResult('error', `无法访问麦克风: ${error.message}`);
+                stopRecording();
+            }
+        }
+        
+        // 使用AudioWorklet处理音频
+        function useAudioWorklet(stream) {
+            const source = audioContext.createMediaStreamSource(stream);
+            const processorNode = new AudioWorkletNode(audioContext, 'pcm-audio-processor');
+            
+            // 处理从AudioWorklet接收的PCM数据
+            processorNode.port.onmessage = (event) => {
+                if (isRecording && websocket && websocket.readyState === WebSocket.OPEN) {
+                    // 直接发送PCM数据到服务器
+                    websocket.send(JSON.stringify({
+                        type: 'audio_data',
+                        data: event.data.data
+                    }));
+                }
+            };
+            
+            // 连接音频节点
+            source.connect(processorNode);
+        }
+        
+        // 使用ScriptProcessorNode处理音频（兼容性更好）
+        function useScriptProcessor(stream) {
+            const source = audioContext.createMediaStreamSource(stream);
+            const processor = audioContext.createScriptProcessor(4096, 1, 1);
+            
+            processor.onaudioprocess = (event) => {
+                if (!isRecording || !websocket || websocket.readyState !== WebSocket.OPEN) {
+                    return;
+                }
+                
+                const inputBuffer = event.inputBuffer;
+                const inputData = inputBuffer.getChannelData(0);
+                
+                // 将Float32Array转换为Int16Array (PCM)
+                const pcm = new Int16Array(inputData.length);
+                for (let i = 0; i < inputData.length; i++) {
+                    // 将[-1, 1]范围的浮点数转换为[-32768, 32767]的整数
+                    pcm[i] = Math.max(-32768, Math.min(32767, inputData[i] * 32768));
+                }
+                
+                // 将Int16Array转换为普通数组发送到服务器
+                // 服务器会将这些有符号整数正确转换为字节
+                websocket.send(JSON.stringify({
+                    type: 'audio_data',
+                    data: Array.from(pcm)
+                }));
+            };
+            
+            // 连接音频节点
+            source.connect(processor);
+            processor.connect(audioContext.destination);
+        }
+
+        // 停止录音
+        function stopRecording() {
+            if (mediaStream) {
+                mediaStream.getTracks().forEach(track => track.stop());
+            }
+            
+            if (microphone) {
+                microphone.disconnect();
+            }
+            
+            if (javascriptNode) {
+                javascriptNode.disconnect();
+            }
+            
+            if (analyser) {
+                analyser.disconnect();
+            }
+            
+            if (audioContext) {
+                audioContext.close();
+            }
+            
+            // 重置所有音频相关变量
+            isRecording = false;
+            mediaStream = null;
+            audioContext = null;
+            analyser = null;
+            microphone = null;
+            javascriptNode = null;
+            
+            startBtn.disabled = false;
+            stopBtn.disabled = true;
+            volumeContainer.classList.add('hidden');
+            
+            addResult('info', '录音已停止');
+        }
+
+        // 设置音频分析器
+        function setupAudioAnalyser(stream) {
+            // 不再创建新的audioContext，使用已存在的
+            analyser = audioContext.createAnalyser();
+            microphone = audioContext.createMediaStreamSource(stream);
+            javascriptNode = audioContext.createScriptProcessor(2048, 1, 1);
+
+            analyser.smoothingTimeConstant = 0.8;
+            analyser.fftSize = 1024;
+
+            microphone.connect(analyser);
+            analyser.connect(javascriptNode);
+            javascriptNode.connect(audioContext.destination);
+
+            javascriptNode.onaudioprocess = function() {
+                if (!isRecording) return;
+                
+                const array = new Uint8Array(analyser.frequencyBinCount);
+                analyser.getByteFrequencyData(array);
+                
+                // 计算音量
+                let values = 0;
+                const length = array.length;
+                for (let i = 0; i < length; i++) {
+                    values += array[i];
+                }
+                const average = values / length;
+                
+                // 更新音量指示器
+                volumeBar.style.width = `${Math.min(100, average)}%`;
+            };
+        }
+
+        // 停止语音识别
+        function stopRecognition() {
+            stopRecording();
+            
+            if (websocket && websocket.readyState === WebSocket.OPEN) {
+                websocket.send(JSON.stringify({
+                    type: 'stop_recognition'
+                }));
+            }
+        }
+
+        // 事件监听器
+        startBtn.addEventListener('click', () => {
+            if (!websocket || websocket.readyState !== WebSocket.OPEN) {
+                connectWebSocket();
+                
+                // 延迟启动录音，等待WebSocket连接建立
+                setTimeout(() => {
+                    if (websocket && websocket.readyState === WebSocket.OPEN) {
+                        startRecording();
+                    } else {
+                        addResult('error', 'WebSocket连接失败');
+                    }
+                }, 1000);
+            } else {
+                startRecording();
+            }
+        });
+
+        stopBtn.addEventListener('click', stopRecognition);
+
+        // 页面加载完成后连接WebSocket
+        window.addEventListener('load', () => {
+            connectWebSocket();
+        });
+
+        // 页面卸载时断开连接
+        window.addEventListener('beforeunload', () => {
+            if (websocket) {
+                websocket.close();
+            }
+        });
+    </script>
+</body>
+</html>
